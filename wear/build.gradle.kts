@@ -39,4 +39,7 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.wear.compose.material)
     implementation(libs.wear.compose.foundation)
+    implementation(libs.wear.tiles)
+    implementation(libs.wear.protolayout)
+    implementation(libs.androidx.concurrent.futures)
 }

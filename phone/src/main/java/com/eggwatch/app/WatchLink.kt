@@ -56,6 +56,7 @@ object WatchLink {
             capturedAt = now,
             hash = "test-$now",
             isTest = true,
+            boardedAt = now,
         )
         return publish(context, ticket)
     }

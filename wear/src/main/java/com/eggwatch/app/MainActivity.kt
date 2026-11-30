@@ -1,16 +1,20 @@
 package com.eggwatch.app
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,11 +23,13 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -37,6 +43,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.LayoutDirection
@@ -53,6 +60,7 @@ import com.eggwatch.shared.RideStatus
 import com.eggwatch.shared.RideStatus.State
 import com.eggwatch.shared.Ticket
 import com.eggwatch.shared.TicketProtocol
+import com.eggwatch.shared.TilePolicy
 import com.eggwatch.shared.latestTicket
 import com.google.android.gms.wearable.DataClient
 import com.google.android.gms.wearable.DataEvent
@@ -61,6 +69,7 @@ import com.google.android.gms.wearable.MessageClient
 import com.google.android.gms.wearable.Wearable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 
 /** A ticket this recent is shown straight away (exit gate, inspector); older ones open on the home screen. */
 private const val FRESH_TICKET_MS = 3 * 60 * 60 * 1000L
@@ -70,9 +79,15 @@ class MainActivity : ComponentActivity() {
     private val askNotifications =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
+    /** Tile taps waiting to be turned into a purchase request; 0 when there are none. */
+    private var pendingTaps by mutableIntStateOf(0)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        // A recreated activity gets its old intent again; that isn't a new tap.
+        val tapped = OneTap.consume(this, intent)
+        if (tapped && savedInstanceState == null) pendingTaps++
+        if (!tapped && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
             askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -80,10 +95,21 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme {
                 CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-                    EggWatchApp(onQrMode = ::setQrMode, onKeepAwake = ::setKeepAwake)
+                    EggWatchApp(
+                        pendingTaps = pendingTaps,
+                        onTapTaken = { pendingTaps = 0 },
+                        onQrMode = ::setQrMode,
+                        onKeepAwake = ::setKeepAwake,
+                    )
                 }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (OneTap.consume(this, intent)) pendingTaps++
     }
 
     override fun onStart() {
@@ -125,7 +151,12 @@ private sealed interface RideUi {
 }
 
 @Composable
-private fun EggWatchApp(onQrMode: (Boolean) -> Unit, onKeepAwake: (Boolean) -> Unit) {
+private fun EggWatchApp(
+    pendingTaps: Int,
+    onTapTaken: () -> Unit,
+    onQrMode: (Boolean) -> Unit,
+    onKeepAwake: (Boolean) -> Unit,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val dataClient = remember { Wearable.getDataClient(context) }
@@ -134,6 +165,10 @@ private fun EggWatchApp(onQrMode: (Boolean) -> Unit, onKeepAwake: (Boolean) -> U
     var loaded by remember { mutableStateOf(false) }
     var showTicket by remember { mutableStateOf(false) }
     var ride by remember { mutableStateOf<RideUi?>(null) }
+    var rideStartedAt by remember { mutableLongStateOf(0L) }
+    // The question before replacing a recent ticket, while it's on screen.
+    var askNew by remember { mutableStateOf<String?>(null) }
+    var checkingTap by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         val latest = runCatching { dataClient.latestTicket() }.getOrNull()
@@ -150,9 +185,14 @@ private fun EggWatchApp(onQrMode: (Boolean) -> Unit, onKeepAwake: (Boolean) -> U
                 .lastOrNull()
                 ?.let {
                     ticket = it
-                    showTicket = true
-                    // The ticket is what a ride was waiting for.
-                    if (ride != null && ride !is RideUi.Failed) ride = null
+                    // During a ride, only a ticket captured since it started is the one
+                    // we're waiting for (even if it came late); an older one may just be
+                    // syncing now. The minute covers clock differences with the phone.
+                    if (ride == null || it.capturedAt >= rideStartedAt - 60_000) {
+                        showTicket = true
+                        ride = null
+                        askNew = null
+                    }
                 }
         }
         dataClient.addListener(listener)
@@ -184,20 +224,92 @@ private fun EggWatchApp(onQrMode: (Boolean) -> Unit, onKeepAwake: (Boolean) -> U
         if (ride == current) ride = RideUi.Failed(message)
     }
 
-    val qrVisible = ride == null && showTicket && ticket != null
+    // An unanswered question goes back to the ticket, never on to a purchase.
+    LaunchedEffect(askNew) {
+        if (askNew == null) return@LaunchedEffect
+        delay(30_000)
+        askNew = null
+    }
+
+    val qrVisible = ride == null && askNew == null && !checkingTap && showTicket && ticket != null
     LaunchedEffect(qrVisible) { onQrMode(qrVisible) }
     LaunchedEffect(ride != null) { if (!qrVisible) onKeepAwake(ride != null) }
 
     fun send(path: String) = scope.launch {
-        if (!RideClient.send(context, path) && path == RideProtocol.PATH_PREPARE) {
+        val starts = path == RideProtocol.PATH_PREPARE || path == RideProtocol.PATH_BUY ||
+            path == RideProtocol.PATH_NEW
+        if (!RideClient.send(context, path) && starts) {
             ride = RideUi.Failed("הטלפון לא מחובר")
         }
     }
 
+    // Declared after the message listener, so the phone's first answer isn't missed.
+    fun startRide(path: String) {
+        askNew = null
+        rideStartedAt = System.currentTimeMillis()
+        ride = RideUi.Sending
+        send(path)
+    }
+
+    /**
+     * The watch's own ticket comes first: at the exit gate it must show at once,
+     * with the phone locked, and must not turn into a purchase.
+     */
+    suspend fun onTileTap() {
+        val saved = try {
+            // Read it again: updates can be missed while the app is in the background.
+            withTimeout(3_000) { dataClient.latestTicket() }
+        } catch (e: Exception) {
+            Log.w("EggWatch", "could not read the saved ticket", e)
+            askNew = "לא הצלחתי לבדוק אם יש כרטיס שמור"
+            return
+        }
+        ticket = saved
+        val ageMs = saved?.takeUnless { it.isTest }?.let { System.currentTimeMillis() - it.startedAt }
+        val action = TilePolicy.onTap(ageMs)
+        Log.i("EggWatch", "tile tap: $action, ticket age ${ageMs?.div(60_000)} min")
+        when (action) {
+            TilePolicy.Action.SHOW -> {
+                ride = null
+                askNew = null
+                showTicket = true
+            }
+            TilePolicy.Action.BUY -> startRide(RideProtocol.PATH_BUY)
+        }
+    }
+
+    LaunchedEffect(pendingTaps) {
+        if (pendingTaps == 0) return@LaunchedEffect
+        onTapTaken()
+        val status = (ride as? RideUi.Phone)?.status?.state
+        val rideRunning = ride is RideUi.Sending || status == State.WORKING || status == State.NEEDS_UNLOCK ||
+            status == State.CONFIRM || status == State.TICKET_READY
+        if (rideRunning || checkingTap) return@LaunchedEffect
+        checkingTap = true
+        // Not in this effect: onTapTaken() restarts it, which would cancel the check.
+        scope.launch {
+            try {
+                onTileTap()
+            } finally {
+                checkingTap = false
+            }
+        }
+    }
+
+    /** The choice between showing the ticket and buying. Opening it buys nothing. */
+    fun openChoice() {
+        ticket?.let { askNew = "הכרטיס האחרון: ${ageLabel(System.currentTimeMillis() - it.startedAt)}" }
+    }
+
+    // Swiping right is "back" on Wear OS. From the ticket it opens the choice, like
+    // the "new ticket" button; from there it closes the app as usual.
+    BackHandler(enabled = qrVisible && ticket?.isTest == false) { openChoice() }
+
     val current = ticket
     val currentRide = ride
+    val question = askNew
     when {
-        !loaded -> Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+        !loaded || checkingTap -> Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
             CircularProgressIndicator()
         }
         currentRide != null -> RideScreen(
@@ -209,13 +321,20 @@ private fun EggWatchApp(onQrMode: (Boolean) -> Unit, onKeepAwake: (Boolean) -> U
             },
             onClose = { ride = null },
         )
-        showTicket && current != null -> TicketScreen(current, onTap = { showTicket = false })
+        question != null -> AskNewScreen(
+            message = question,
+            hasTicket = showTicket && current != null,
+            onBack = { askNew = null },
+            onBuy = { startRide(RideProtocol.PATH_NEW) },
+        )
+        showTicket && current != null -> TicketScreen(
+            current,
+            onTap = { showTicket = false },
+            onNew = ::openChoice,
+        )
         else -> HomeScreen(
             lastTicket = current,
-            onStartRide = {
-                ride = RideUi.Sending
-                send(RideProtocol.PATH_PREPARE)
-            },
+            onStartRide = { startRide(RideProtocol.PATH_PREPARE) },
             onShowTicket = { showTicket = true },
         )
     }
@@ -231,8 +350,12 @@ private fun HomeScreen(lastTicket: Ticket?, onStartRide: () -> Unit, onShowTicke
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
-        Text("🥚", fontSize = 26.sp)
-        Spacer(Modifier.height(8.dp))
+        Image(
+            painter = painterResource(com.eggwatch.shared.R.drawable.egg_mascot),
+            contentDescription = null,
+            modifier = Modifier.size(60.dp),
+        )
+        Spacer(Modifier.height(4.dp))
         Chip(
             onClick = onStartRide,
             label = { Text("כרטיס לרכבת קלה", fontWeight = FontWeight.Bold) },
@@ -243,7 +366,7 @@ private fun HomeScreen(lastTicket: Ticket?, onStartRide: () -> Unit, onShowTicke
             Spacer(Modifier.height(6.dp))
             CompactChip(
                 onClick = onShowTicket,
-                label = { Text("הכרטיס האחרון · ${ageLabel(System.currentTimeMillis() - lastTicket.capturedAt)}") },
+                label = { Text("הכרטיס האחרון · ${ageLabel(System.currentTimeMillis() - lastTicket.startedAt)}") },
                 colors = ChipDefaults.secondaryChipColors(),
             )
         }
@@ -285,6 +408,10 @@ private fun RideScreen(ride: RideUi, onConfirm: () -> Unit, onCancel: () -> Unit
                 CompactChip(onClick = onCancel, label = { Text("ביטול") }, colors = ChipDefaults.secondaryChipColors())
             }
             status?.state == State.CONFIRM -> {
+                if (status.message.isNotBlank()) {
+                    Text(status.message, fontSize = 13.sp, color = Color(0xFFFFC933), textAlign = TextAlign.Center)
+                    Spacer(Modifier.height(4.dp))
+                }
                 Text(status.station, fontSize = 20.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
                 Text(
                     listOf(status.price, passengersLabel(status.passengers)).filter { it.isNotBlank() }.joinToString(" · "),
@@ -313,8 +440,37 @@ private fun RideScreen(ride: RideUi, onConfirm: () -> Unit, onCancel: () -> Unit
     }
 }
 
+/** Show the ticket or buy a new one (from the ticket's button or a swipe right). Going back is the big, safe choice. */
 @Composable
-private fun TicketScreen(ticket: Ticket, onTap: () -> Unit) {
+private fun AskNewScreen(message: String, hasTicket: Boolean, onBack: () -> Unit, onBuy: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .padding(horizontal = 22.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Text("לקנות כרטיס חדש?", fontSize = 18.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
+        Text(message, fontSize = 13.sp, color = Color.LightGray, textAlign = TextAlign.Center)
+        Spacer(Modifier.height(10.dp))
+        Chip(
+            onClick = onBack,
+            label = { Text(if (hasTicket) "להציג את הכרטיס" else "לא לקנות", fontWeight = FontWeight.Bold) },
+            colors = ChipDefaults.primaryChipColors(),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(8.dp))
+        CompactChip(
+            onClick = onBuy,
+            label = { Text("לקנות חדש") },
+            colors = ChipDefaults.secondaryChipColors(),
+        )
+    }
+}
+
+@Composable
+private fun TicketScreen(ticket: Ticket, onTap: () -> Unit, onNew: () -> Unit) {
     val image = remember(ticket.hash, ticket.capturedAt) { ticket.modules.toBitmap().asImageBitmap() }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
@@ -340,8 +496,22 @@ private fun TicketScreen(ticket: Ticket, onTap: () -> Unit) {
             contentScale = ContentScale.Fit,
             modifier = Modifier.fillMaxSize(0.70f),
         )
+        if (!ticket.isTest) {
+            // Small and at the edge, so it stays out of the QR quiet zone.
+            Text(
+                text = "כרטיס חדש",
+                color = Color.DarkGray,
+                fontSize = 11.sp,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 5.dp)
+                    .background(Color(0xFFEDEDED), RoundedCornerShape(10.dp))
+                    .clickable(onClick = onNew)
+                    .padding(horizontal = 10.dp, vertical = 2.dp),
+            )
+        }
         Text(
-            text = ageLabel(now - ticket.capturedAt).let { if (ticket.isTest) "בדיקה · $it" else it },
+            text = ageLabel(now - ticket.startedAt).let { if (ticket.isTest) "בדיקה · $it" else it },
             color = Color.DarkGray,
             fontSize = 11.sp,
             modifier = Modifier

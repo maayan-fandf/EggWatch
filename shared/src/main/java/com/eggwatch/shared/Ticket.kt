@@ -18,6 +18,7 @@ object TicketProtocol {
     const val KEY_SIZE = "size"
     const val KEY_BITS = "bits"
     const val KEY_CAPTURED_AT = "capturedAt"
+    const val KEY_BOARDED_AT = "boardedAt"
     const val KEY_HASH = "hash"
     const val KEY_TEST = "test"
 }
@@ -66,11 +67,17 @@ class Ticket(
     val capturedAt: Long,
     val hash: String,
     val isTest: Boolean,
+    /** When the ride began, as far as the phone knows; 0 from older phone apps. */
+    val boardedAt: Long,
 ) {
+    /** Use this for the ticket's age: [capturedAt] moves every time it is sent again. */
+    val startedAt: Long get() = if (boardedAt > 0) boardedAt else capturedAt
+
     fun writeTo(map: DataMap) {
         map.putInt(TicketProtocol.KEY_SIZE, modules.size)
         map.putByteArray(TicketProtocol.KEY_BITS, modules.pack())
         map.putLong(TicketProtocol.KEY_CAPTURED_AT, capturedAt)
+        map.putLong(TicketProtocol.KEY_BOARDED_AT, boardedAt)
         map.putString(TicketProtocol.KEY_HASH, hash)
         map.putBoolean(TicketProtocol.KEY_TEST, isTest)
     }
@@ -85,6 +92,7 @@ class Ticket(
                 capturedAt = map.getLong(TicketProtocol.KEY_CAPTURED_AT),
                 hash = map.getString(TicketProtocol.KEY_HASH, ""),
                 isTest = map.getBoolean(TicketProtocol.KEY_TEST, false),
+                boardedAt = map.getLong(TicketProtocol.KEY_BOARDED_AT, 0L),
             )
         }
     }

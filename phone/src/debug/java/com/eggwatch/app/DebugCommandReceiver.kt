@@ -20,7 +20,7 @@ class DebugCommandReceiver : BroadcastReceiver() {
                 Log.i(TAG, "test ticket sent; watches=$watches")
             }
             // Starts a ride as if from the watch. There is deliberately no confirm
-            // command: creating a ticket charges money, so only the watch can approve it.
+            // or one-tap buy command: creating a ticket charges money, so only the watch can approve it.
             ACTION_RIDE_PREPARE -> suspend { RideRunner.onMessage(app, RideProtocol.PATH_PREPARE, null) }
             ACTION_RIDE_CANCEL -> suspend { RideRunner.onMessage(app, RideProtocol.PATH_CANCEL, null) }
             else -> return

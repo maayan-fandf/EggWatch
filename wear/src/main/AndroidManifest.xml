@@ -28,6 +28,21 @@
             </intent-filter>
         </activity>
 
+        <!-- One-tap ticket tile. -->
+        <service
+            android:name=".BuyTileService"
+            android:description="@string/tile_description"
+            android:exported="true"
+            android:label="@string/tile_label"
+            android:permission="com.google.android.wearable.permission.BIND_TILE_PROVIDER">
+            <intent-filter>
+                <action android:name="androidx.wear.tiles.action.BIND_TILE_PROVIDER" />
+            </intent-filter>
+            <meta-data
+                android:name="androidx.wear.tiles.PREVIEW"
+                android:resource="@drawable/tile_preview" />
+        </service>
+
         <!-- Woken by Play Services when the phone publishes a new ticket. -->
         <service
             android:name=".TicketListenerService"

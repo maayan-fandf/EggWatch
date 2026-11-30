@@ -9,10 +9,20 @@ import org.json.JSONObject
  * panel and answers with a [RideStatus.State.CONFIRM] carrying station, price
  * and passengers. Only after the watch sends [PATH_CONFIRM] does the phone
  * press "create ticket" — creating a ticket charges the user.
+ *
+ * [PATH_BUY] (the watch tile) is the one-tap version: the tap itself is the
+ * approval, so the phone presses "create ticket" without asking. It still
+ * answers with CONFIRM when something is unusual (see RideRunner). The watch
+ * sends it only when it holds no recent ticket (see [TilePolicy]).
+ *
+ * [PATH_NEW] is sent after the user was shown a recent ticket and explicitly
+ * chose a new one.
  */
 object RideProtocol {
     const val PATH_PREFIX = "/ride"
     const val PATH_PREPARE = "/ride/prepare"
+    const val PATH_BUY = "/ride/buy"
+    const val PATH_NEW = "/ride/new"
     const val PATH_CONFIRM = "/ride/confirm"
     const val PATH_CANCEL = "/ride/cancel"
     const val PATH_STATUS = "/ride/status"

@@ -44,6 +44,22 @@ class TicketWatcherService : AccessibilityService() {
     private val shotExecutor = Executors.newSingleThreadExecutor()
     private var watchJob: Job? = null
 
+    @Volatile
+    private var republish = false
+
+    /**
+     * While true, codes aren't sent to the watch. A ride sets it until it knows
+     * which ticket it wants: Egged often opens on an old one, and the watch would
+     * take that as the ticket it's waiting for.
+     */
+    @Volatile
+    var holdTickets = false
+
+    /** Sends the next code seen to the watch even if it was already sent. */
+    fun republishNext() {
+        republish = true
+    }
+
     override fun onServiceConnected() {
         RideLog.init(applicationContext)
         RideLog.add("service_on")
@@ -82,6 +98,15 @@ class TicketWatcherService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
         if (event.packageName != EGG_PACKAGE) return
+        ensureWatching()
+    }
+
+    /**
+     * Starts the mirror if it isn't running. Events normally do this, but a still
+     * screen (a ticket that was already open) doesn't send any.
+     */
+    @Synchronized
+    fun ensureWatching() {
         if (watchJob?.isActive == true) return
         watchJob = scope.launch { watchEgg() }
     }
@@ -134,6 +159,8 @@ class TicketWatcherService : AccessibilityService() {
             if (signature == screenIds) return
             screenIds = signature
             blackFrameLogged = false
+            (EggDriver(this@TicketWatcherService).screen() as? EggDriver.Screen.ActiveTicket)
+                ?.let { LastRide.save(applicationContext, it) }
             RideLog.add("screen") {
                 put("ids", JSONArray(ids.toList()))
                 put("texts", JSONArray(texts))
@@ -171,7 +198,10 @@ class TicketWatcherService : AccessibilityService() {
                 if (current != null && ++current.misses >= 2) end(current, now)
                 return
             }
-            if (current != null && current.hash == hit.hash) {
+            if (holdTickets) return
+            val force = republish
+            republish = false
+            if (current != null && current.hash == hit.hash && !force) {
                 current.scans++
                 current.misses = 0
                 current.lastSeen = now
@@ -189,7 +219,18 @@ class TicketWatcherService : AccessibilityService() {
             }
             val watches = WatchLink.publish(
                 applicationContext,
-                Ticket(hit.modules, capturedAt = now, hash = hit.hash, isTest = false),
+                Ticket(
+                    hit.modules,
+                    capturedAt = now,
+                    hash = hit.hash,
+                    isTest = false,
+                    boardedAt = LastRide.boardedAt(
+                        applicationContext,
+                        hit.hash,
+                        EggDriver(this@TicketWatcherService).screen() as? EggDriver.Screen.ActiveTicket,
+                        now,
+                    ),
+                ),
             )
             RideLog.add("sent") {
                 put("hash", hit.hash)

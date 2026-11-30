@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="tile_label">כרטיס בלחיצה</string>
+    <string name="tile_description">קונה כרטיס לרכבת הקלה בלחיצה אחת, בלי לשאול</string>
+    <string name="tile_buy">קנה כרטיס</string>
+    <string name="tile_light_rail">רכבת קלה</string>
+</resources>

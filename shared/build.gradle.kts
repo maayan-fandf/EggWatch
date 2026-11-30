@@ -18,4 +18,5 @@ android {
 dependencies {
     api(libs.play.services.wearable)
     api(libs.kotlinx.coroutines.play.services)
+    testImplementation(libs.junit)
 }

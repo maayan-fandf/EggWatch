@@ -5,6 +5,7 @@ import android.graphics.Rect
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
 import kotlinx.coroutines.delay
+import java.util.Calendar
 
 /**
  * Reads and presses Egged's screens through the accessibility service.
@@ -16,7 +17,11 @@ import kotlinx.coroutines.delay
  *               other_scan_progress while locating;
  *               at_the_station ("אני בתחנה, בואו ננסה שוב") when no station was found
  *   no station: train_not_in_station_title, train_not_in_station_positive_button_wrapper
- *   ticket:     boarding_pass_train_card ("כרטיס נסיעה פעיל")
+ *   refresh:    cv_other_refresh_station ("זאת לא התחנה שלי") looks for the station again
+ *   ticket:     boarding_pass_train_card ("כרטיס נסיעה פעיל"), with entrance_station and
+ *               entrance_time ("09:24"); closed by the toolbar's "סגירה" button. Israel
+ *               Railways tickets reuse the same card: boarding_pass_recycler_exit or
+ *               cl_train_checkin_wrapper. (i_paid_train is only a line of text.)
  */
 class EggDriver(private val service: TicketWatcherService) {
 
@@ -28,7 +33,26 @@ class EggDriver(private val service: TicketWatcherService) {
         data object NoStationFound : Screen
         data class StationPanel(val station: String, val price: String, val passengers: Int) : Screen
         data object NotAtStation : Screen
-        data object ActiveTicket : Screen
+        /** [boardedAt] is the time on the card, "HH:mm"; blank on Israel Railways tickets. */
+        data class ActiveTicket(
+            val lightRail: Boolean,
+            val station: String,
+            val boardedAt: String,
+        ) : Screen {
+            /**
+             * Minutes since boarding, or null if unknown. The card has no date, so this
+             * can only be too low (a day-old ticket looks new), never too high.
+             */
+            fun ageMinutes(): Int? {
+                val match = TIME.matchEntire(boardedAt) ?: return null
+                val (hours, minutes) = match.destructured
+                val now = Calendar.getInstance()
+                val nowMinutes = now.get(Calendar.HOUR_OF_DAY) * 60 + now.get(Calendar.MINUTE)
+                val age = Math.floorMod(nowMinutes - (hours.toInt() * 60 + minutes.toInt()), DAY_MINUTES)
+                // Egged's clock can run slightly ahead of the phone's.
+                return if (age > DAY_MINUTES - CLOCK_SKEW_MINUTES) 0 else age
+            }
+        }
         data object Other : Screen
     }
 
@@ -44,7 +68,15 @@ class EggDriver(private val service: TicketWatcherService) {
     fun screen(): Screen? {
         val root = service.eggRoot() ?: return null
         return when {
-            root.has(ACTIVE_TICKET) -> Screen.ActiveTicket
+            root.has(ACTIVE_TICKET) -> {
+                val lightRail = root.has(TICKET_TIME) && root.has(TICKET_STATION) &&
+                    !root.has(RAIL_EXIT) && !root.has(RAIL_ENTRY)
+                Screen.ActiveTicket(
+                    lightRail = lightRail,
+                    station = if (lightRail) root.text(TICKET_STATION) else "",
+                    boardedAt = if (lightRail) root.text(TICKET_TIME) else "",
+                )
+            }
             root.has(NOT_IN_STATION) -> Screen.NotAtStation
             root.has(STATION_NAME) -> {
                 val station = root.text(STATION_NAME)
@@ -87,6 +119,20 @@ class EggDriver(private val service: TicketWatcherService) {
     }
 
     suspend fun openLightRailPanel() = click(LIGHT_RAIL)
+    suspend fun refreshStation() = click(REFRESH_STATION)
+
+    /** Closes the card with its toolbar button, only if it is still showing exactly [ticket]. */
+    fun closeTicket(ticket: Screen.ActiveTicket): Boolean {
+        if (!ticket.lightRail || screen() != ticket) return false
+        val toolbar = service.eggRoot()?.find(TICKET_TOOLBAR) ?: return false
+        for (i in 0 until toolbar.childCount) {
+            val child = toolbar.getChild(i) ?: continue
+            if (child.isClickable && child.contentDescription?.toString()?.trim() == TICKET_CLOSE_LABEL) {
+                return child.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            }
+        }
+        return false
+    }
     suspend fun createTicket() = click(CREATE_TICKET)
     suspend fun dismissNotAtStation() = click(NOT_IN_STATION_OK)
     suspend fun retryStation() = click(RETRY_STATION)
@@ -120,7 +166,17 @@ class EggDriver(private val service: TicketWatcherService) {
         const val RETRY_STATION = "at_the_station"
         const val NOT_IN_STATION = "train_not_in_station_title"
         const val NOT_IN_STATION_OK = "train_not_in_station_positive_button_wrapper"
+        const val REFRESH_STATION = "cv_other_refresh_station"
         const val ACTIVE_TICKET = "boarding_pass_train_card"
+        const val TICKET_STATION = "entrance_station"
+        const val TICKET_TIME = "entrance_time"
+        const val TICKET_TOOLBAR = "toolbar_pay"
+        const val TICKET_CLOSE_LABEL = "סגירה"
+        const val RAIL_EXIT = "boarding_pass_recycler_exit"
+        const val RAIL_ENTRY = "cl_train_checkin_wrapper"
+        const val DAY_MINUTES = 24 * 60
+        const val CLOCK_SKEW_MINUTES = 5
+        val TIME = Regex("""(\d{1,2}):(\d{2})""")
         const val PAYMENT_TAB = "rp_bottom_bar_item_israpass"
     }
 }
